@@ -40,10 +40,15 @@ function Test-Port([string]$TargetHost, [int]$Port, [int]$TimeoutMs) {
 
 function Connect-Wifi {
     # Match the wireless adapter by media type, not by a hardcoded adapter name.
-    $adapter = Get-NetAdapter -ErrorAction SilentlyContinue |
-        Where-Object { $_.MediaType -eq 'Native 802.11' } | Select-Object -First 1
-    if (-not $adapter) { Log 'no wireless adapter found'; return }
-    if ($adapter.Status -eq 'Up') { return }
+    # -Physical skips the Wi-Fi Direct virtual adapters, which are always disconnected.
+    $adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
+        Where-Object { $_.MediaType -eq 'Native 802.11' })
+    if (-not $adapters) { return }
+    if ($adapters | Where-Object { $_.Status -eq 'Up' }) { return }
+    # "netsh wlan connect" makes the adapter re-associate, so asking every check would keep
+    # knocking a recovering Wi-Fi off the air. Ask at most once a minute.
+    if ($script:LastWifiRequest -and ((Get-Date) - $script:LastWifiRequest).TotalSeconds -lt 60) { return }
+    $script:LastWifiRequest = Get-Date
     $name = Get-WifiProfileName
     if (-not $name) { Log 'no saved wireless profile'; return }
     netsh wlan connect name="$name" | Out-Null
@@ -88,6 +93,9 @@ Stop-StrayClients
 $client = $null
 $backoff = 5
 while ($true) {
+  # One failed check (a locked log file, a flaky cmdlet) must not end the supervisor:
+  # with ErrorActionPreference Stop it would exit and nothing would restart the client.
+  try {
     Connect-Wifi
     if ((Test-Path $ReportLog) -and (Get-Item $ReportLog).Length -gt 1048576) {
         Set-Content -Path $ReportLog -Value ''
@@ -105,5 +113,8 @@ while ($true) {
     } else {
         Log 'server not reachable yet; waiting'
     }
+  } catch {
+    try { Log "check failed: $($_.Exception.Message)" } catch {}
+  }
     Start-Sleep -Seconds $CheckSeconds
 }
