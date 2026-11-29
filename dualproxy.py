@@ -38,7 +38,11 @@ TICK = 0.005
 PING_INTERVAL = 1.0
 LINK_TIMEOUT = 5.0
 CONNECT_TIMEOUT = 15.0
+SOCKS_TIMEOUT = 10.0  # アプリがSOCKSの挨拶を送らないまま居座るのを許さない
 SESSION_TIMEOUT = 120.0
+# クライアントはサーバーより少し長く待ってから諦める (先にサーバーがセッションを捨て終える)
+CLIENT_SESSION_MARGIN = 30.0
+REAP_INTERVAL = 5.0
 STREAM_IDLE_TIMEOUT = 60.0
 MAX_STREAMS = 4096
 REDETECT = 15.0
@@ -63,7 +67,8 @@ class AuthError(Exception):
 
 
 def note(message):
-    print(message, file=sys.stderr, flush=True)
+    # 時刻を付ける: 経路の不調はいつ起きたかが分からないと切り分けられない
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}", file=sys.stderr, flush=True)
 
 
 def encode(frame):
@@ -136,37 +141,66 @@ class Stream:
             self.window_open.set()
 
     def abort(self):
-        self.mux.forget(self)
+        """相手からRSTが来た: 送り残しは捨て、中継を止める (相手へRSTは返さない)。"""
+        self.mux.forget(self, purge=True)
         if self.run_task and self.run_task is not asyncio.current_task():
             self.run_task.cancel()
 
+    def finish(self):
+        """正常に終わった。キューに残ったデータとFINは捨てずに届ける
+        (捨てると、送信側を先に閉じた接続で応答の末尾が欠ける)。"""
+        self.mux.forget(self)
+
+    def fail(self):
+        """異常に終わった。送り残しを捨て、相手にRSTで伝える
+        (伝えないと、相手側のストリームと接続先の接続が残り続ける)。
+        RSTは捨てた後に積むので、リンクが詰まっていても消えない。"""
+        if self.mux.forget(self, purge=True):
+            self.mux.send_control((RST, self.id, 0, b""))
+
     async def serve(self, target):
         """サーバー側: 本来の接続先へつないで中継する。"""
-        host, _, port = target.decode().rpartition(":")
         try:
+            host, _, port = target.decode().rpartition(":")
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(host.strip("[]"), int(port)), CONNECT_TIMEOUT
             )
         except (OSError, asyncio.TimeoutError, ValueError):
             self.send_control(OPEN_FAIL)
-            self.mux.forget(self)
+            self.finish()
             return
         tune_socket(writer)
         self.send_control(OPEN_OK)
         await self.relay(reader, writer)
 
     async def relay(self, reader, writer):
+        # 両方向を別タスクにして、片方がエラーで終わったらもう片方も必ず止める
+        # (gather は残りを止めないので、窓待ちで止まった側がタスクごと残っていた)。
+        pumps = [asyncio.create_task(self.pump_out(reader)), asyncio.create_task(self.pump_in(writer))]
+        graceful = False
         try:
-            await asyncio.gather(self.pump_out(reader), self.pump_in(writer))
+            done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_EXCEPTION)
+            for task in done:
+                task.result()  # どちらかのエラーをここで受け取る
+            graceful = True
         except (OSError, EOFError):
-            self.mux.send_control((RST, self.id, 0, b""))
-        except asyncio.CancelledError:
-            # 中断された相手には「切れた」ことを伝える (黙って閉じると向こうが待ち続ける)
-            self.mux.send_control((RST, self.id, 0, b""))
-            raise
+            pass
+        except Exception as e:
+            # 想定外でも、この接続だけを異常終了として片付ける (他の接続とリンクは続ける)
+            note(f"ストリーム{self.id} の中継で想定外のエラー: {e!r}")
         finally:
-            self.mux.forget(self)
-            writer.close()
+            for task in pumps:
+                task.cancel()
+            await asyncio.gather(*pumps, return_exceptions=True)
+            # 中断 (キャンセル) も含め、正常でない終わり方は相手に伝える
+            if graceful:
+                self.finish()
+                writer.close()
+            else:
+                self.fail()
+                # close() は送り残しが掃けるまでソケットを閉じない。読まない相手だと
+                # 永久に開いたままになるので、異常終了ではすぐ切る (相手にはリセットが届く)。
+                writer.transport.abort()
 
     async def pump_out(self, reader):
         while data := await reader.read(MAX_PAYLOAD):
@@ -207,6 +241,7 @@ class Mux:
         self.demand = collections.deque()
         self.room_waiters = []
         self.next_stream_id = 1
+        self.epoch = os.urandom(16)  # サーバー側で使う: このセッションの世代
         self.disconnected_at = time.monotonic()
         self.data_bytes = 0
         # 世代番号: サーバーが再起動した後の古いリンクの未確認フレームは
@@ -298,14 +333,29 @@ class Mux:
             if not fut.done():
                 fut.set_result(None)
 
+    def remember_closed(self, stream_id):
+        self.closed[stream_id] = None
+        if len(self.closed) > CLOSED_MEMORY:
+            self.closed.popitem(last=False)
+
     def receive(self, frame):
         kind, stream_id, value, payload = frame
         stream = self.streams.get(stream_id)
         if stream is None:
-            if not self.accept_streams or kind not in SEQUENCED or stream_id in self.closed:
+            if not self.accept_streams or stream_id in self.closed:
+                return
+            if kind == RST:
+                # 別のリンクを通ったRSTがOPENより先に着いた。後から来るOPENで
+                # 接続先を開かないよう、閉じたストリームとして覚えておく。
+                self.remember_closed(stream_id)
+                return
+            if kind not in SEQUENCED:
                 return
             if len(self.streams) >= MAX_STREAMS:
-                note(f"ストリームが多すぎます ({len(self.streams)})。新しい接続は破棄します")
+                note(f"ストリームが多すぎます ({len(self.streams)})。新しい接続は断ります")
+                # 黙って捨てるとクライアントは接続のタイムアウトまで待つ。すぐ失敗を返す。
+                self.remember_closed(stream_id)
+                self.send_control((OPEN_FAIL, stream_id, 0, b""))
                 return
             stream = self.streams[stream_id] = Stream(self, stream_id)
         if kind == RST:
@@ -321,20 +371,21 @@ class Mux:
         self.next_stream_id += 1
         return stream
 
-    def forget(self, stream):
+    def forget(self, stream, purge=False):
+        """ストリームを登録から外す。今回外したなら True。
+        purge は異常終了のときだけ: キューに残ったこのストリームのフレームを捨てる
+        (RSTは残す)。正常終了で捨てると、まだ届いていない末尾のデータとFINが消える。"""
         if self.streams.pop(stream.id, None) is None:
-            return
-        self.closed[stream.id] = None
-        if len(self.closed) > CLOSED_MEMORY:
-            self.closed.popitem(last=False)
-        # 队列に残ったフレームは次に張ったリンクで送られてしまうので、ここで捨てる
-        for queue in (self.retry, self.control, self.data):
-            for frame in list(queue):
-                if frame[1] == stream.id:
+            return False
+        self.remember_closed(stream.id)
+        if purge:
+            for queue in (self.retry, self.control, self.data):
+                for frame in [f for f in queue if f[1] == stream.id and f[0] != RST]:
                     queue.remove(frame)
                     if queue is self.data:
                         self.data_bytes -= len(frame[3])
-        self.release_room()
+            self.release_room()
+        return True
 
     def add_link(self, link):
         self.links.add(link)
@@ -349,9 +400,12 @@ class Mux:
             self.disconnected_at = time.monotonic()
         self.wake()
 
-    def reset(self):
+    def reset(self, notify_peer=False):
+        """全ストリームを中断し、キューを空にする。notify_peer なら、中断したストリームの
+        RSTを次に張れたリンクで送る (相手がまだそのストリームを持っている場合のため)。"""
         self.generation += 1  # これ以降に張られたリンクだけが新しいサーバーと組む
-        for stream in list(self.streams.values()):
+        aborted = list(self.streams.values())
+        for stream in aborted:
             stream.abort()
         for queue in (self.retry, self.control, self.data):
             queue.clear()
@@ -361,6 +415,10 @@ class Mux:
             if not entry[1].done():
                 entry[1].cancel()
         self.release_room()
+        if notify_peer:
+            for stream in aborted:
+                self.control.append((RST, stream.id, 0, b""))
+        return aborted
 
 
 class Link:
@@ -381,6 +439,8 @@ class Link:
 
     def write_raw(self, frame):
         """ACK と PING はキューを通さない。送路が詰まっていても生きたことを伝えられる。"""
+        if self.writer.transport.is_closing():
+            return  # 切れたリンクに書き続けると asyncio が警告を出し続ける
         try:
             self.writer.write(encode(frame))
         except (OSError, RuntimeError):
@@ -414,6 +474,9 @@ class Link:
             if frame[0] not in UNTRACKED:
                 self.inflight.append((frame, time.monotonic()))
                 self.inflight_bytes += len(frame[3])
+            if self.writer.transport.is_closing():
+                # 未確認に積んだので、このリンクが外れるときに他のリンクで再送される
+                raise ConnectionResetError("リンクは既に閉じています")
             # header と payload を分けて書く: transport はバッファの要素を後でつなぐので、
             # 結合した bytes を作るときのような 1 フレームぶんのコピーが消える。
             write(pack(frame[0], frame[1], frame[2], len(frame[3])))
@@ -493,7 +556,7 @@ class Server:
         self.secret = secret
         self.host = host
         self.port = port
-        self.epoch = os.urandom(16)
+        self.session_timeout = SESSION_TIMEOUT
         self.sessions = {}
         self.tasks = set()
         self.server = None
@@ -508,17 +571,23 @@ class Server:
 
     async def reap(self):
         while True:
-            await asyncio.sleep(5)
-            now = time.monotonic()
-            for session_id, mux in list(self.sessions.items()):
-                # 届かないフレームを待っているだけのストリームを放す (リンクがあっても)
-                for stream in list(mux.streams.values()):
-                    if stream.rx_buffer and now - stream.last_activity > STREAM_IDLE_TIMEOUT:
-                        note(f"ストリーム{stream.id} を放棄 (待っているフレームが届きません)")
-                        stream.abort()
-                if not mux.links and now - mux.disconnected_at > SESSION_TIMEOUT:
-                    mux.reset()
-                    del self.sessions[session_id]
+            await asyncio.sleep(REAP_INTERVAL)
+            try:
+                self.reap_once(time.monotonic())
+            except Exception as e:
+                # ここで抜けると、以後セッションが二度と片付かない
+                note(f"セッションの片付けで想定外のエラー: {e!r}")
+
+    def reap_once(self, now):
+        for session_id, mux in list(self.sessions.items()):
+            # 届かないフレームを待っているだけのストリームを放す (リンクがあっても)
+            for stream in list(mux.streams.values()):
+                if stream.rx_buffer and now - stream.last_activity > STREAM_IDLE_TIMEOUT:
+                    note(f"ストリーム{stream.id} を放棄 (待っているフレームが届きません)")
+                    stream.abort()
+            if not mux.links and now - mux.disconnected_at > self.session_timeout:
+                mux.reset()
+                del self.sessions[session_id]
 
     async def handle(self, reader, writer):
         self.tasks.add(asyncio.current_task())
@@ -530,9 +599,15 @@ class Server:
             expected = hmac.new(self.secret, nonce, hashlib.sha256).digest()
             if not hmac.compare_digest(reply[:32], expected):
                 return
-            writer.write(self.epoch)
+            session_id = reply[32:]
+            mux = self.sessions.get(session_id)
+            if mux is None:
+                mux = self.sessions[session_id] = Mux(accept_streams=True)
+            # 世代はセッションごと: 捨てたセッションに戻ってきたクライアントにも
+            # (再起動と同じく) 世代が変わったと分かり、続けられない古いストリームを閉じられる。
+            # 旧版のクライアントも「世代が変わったら作り直す」ので、互換のまま。
+            writer.write(mux.epoch)
             await writer.drain()
-            mux = self.sessions.setdefault(reply[32:], Mux(accept_streams=True))
             await Link(mux, reader, writer, str(writer.get_extra_info("peername")[0])).run()
         except (OSError, EOFError, asyncio.TimeoutError):
             pass
@@ -541,12 +616,17 @@ class Server:
             writer.close()
 
     async def stop(self):
-        self.server.close()
+        if self.server:
+            self.server.close()
         for task in list(self.tasks):
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+        running = []
         for mux in self.sessions.values():
-            mux.reset()
+            running += [s.run_task for s in mux.reset() if s.run_task]
+        self.sessions.clear()
+        # 中継のタスクが接続先を閉じ終えるまで待つ (止めた後に動くタスクを残さない)
+        await asyncio.gather(*running, return_exceptions=True)
 
 
 class Client:
@@ -564,15 +644,27 @@ class Client:
         self.epoch = None
         self.mux = Mux(accept_streams=False)
         self.active = set()
-        self.tasks = []
+        self.tasks = set()
         self.handlers = set()
         self.server = None
         self.auth_failed = False
         self.auth_noted = False
+        self.auth_streak = 0
+        # サーバーがセッションを捨てる (SESSION_TIMEOUT) より少し長く経路が無ければ、
+        # 残ったストリームはもう続けられないので閉じる (アプリを永久に待たせない)。
+        self.session_timeout = SESSION_TIMEOUT + CLIENT_SESSION_MARGIN
         # 経路は起動時に焼き込まず、必要なら自分で見つける (新しい経路はリンクを追加するだけ)
         self.auto_sources = auto_sources
         self.source_tasks = {}
+        self.missing = {}
         self.unusable = dict.fromkeys(sources, 0)
+
+    def spawn(self, coro):
+        """自分が持つ長寿命タスクを作る。終わったタスクは手放す (経路の増減で溜めない)。"""
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
 
     async def start(self):
         try:
@@ -583,7 +675,8 @@ class Client:
         for source in list(self.sources):
             self.ensure_source(source)
         if self.auto_sources:
-            self.tasks.append(asyncio.create_task(self.manage_sources()))
+            self.spawn(self.manage_sources())
+        self.spawn(self.watch_session())
 
     def ensure_source(self, source):
         if source in self.source_tasks:
@@ -591,9 +684,19 @@ class Client:
         # 自動検出の経路は __init__ の後で来る。数え始めておかないと、最初の失敗の
         # 処理で KeyError になり、その経路のタスクが黙って消える。
         self.unusable.setdefault(source, 0)
-        tasks = [asyncio.create_task(self.maintain_link(source)) for _ in range(self.links_per_source)]
-        self.source_tasks[source] = tasks
-        self.tasks.extend(tasks)
+        self.source_tasks[source] = [self.spawn(self.maintain_link(source))
+                                     for _ in range(self.links_per_source)]
+
+    async def watch_session(self):
+        while True:
+            await asyncio.sleep(REAP_INTERVAL)
+            if self.mux.links or not self.mux.streams:
+                continue
+            if time.monotonic() - self.mux.disconnected_at > self.session_timeout:
+                note(f"経路が {self.session_timeout:g} 秒戻らないので、残っていた接続"
+                     f" {len(self.mux.streams)} 本を閉じます")
+                # 次に張れたリンクでRSTを送り、サーバーにまだ残っていれば向こうも閉じる
+                self.mux.reset(notify_peer=True)
 
     def drop_source(self, source):
         """その経路を諦める。張っていたリンクは切られ、未確認のフレームは他の経路で再送される。"""
@@ -613,17 +716,31 @@ class Client:
     async def manage_sources(self):
         while True:
             await asyncio.sleep(REDETECT)
-            found = await asyncio.to_thread(self.detect_sources)
-            if not found:
-                continue  # 一時的に全部のアダプタが見えなくなっても、既存の経路は維持する
-            for source in found:
-                if source not in self.source_tasks:
-                    note(f"経路を追加: {source}")
-                    self.ensure_source(source)
-            for source in list(self.source_tasks):
-                if source not in found:
-                    note(f"経路を削除: {source}")
-                    self.drop_source(source)
+            try:
+                found = await asyncio.to_thread(self.detect_sources)
+                self.apply_sources(found)
+            except Exception as e:
+                # ここで抜けると、以後の経路の増減が二度と反映されない
+                note(f"経路の検出で想定外のエラー: {e!r}")
+
+    def apply_sources(self, found):
+        if not found:
+            return  # 一時的に全部のアダプタが見えなくなっても、既存の経路は維持する
+        for source in found:
+            self.missing.pop(source, None)
+            if source not in self.source_tasks:
+                note(f"経路を追加: {source}")
+                self.ensure_source(source)
+        for source in list(self.source_tasks):
+            if source in found:
+                continue
+            # 1回見えなかっただけでは外さない (Wi-Fiのローミングなどで一瞬だけ消える)。
+            # 本当に消えた経路は、張れずに間隔を広げて試すだけなので、急いで外す必要はない。
+            self.missing[source] = self.missing.get(source, 0) + 1
+            if self.missing[source] >= 2:
+                note(f"経路を削除: {source}")
+                self.missing.pop(source)
+                self.drop_source(source)
 
     async def maintain_link(self, source):
         while True:
@@ -642,11 +759,15 @@ class Client:
                 await asyncio.sleep(RECONNECT)
                 continue
             except AuthError:
+                # 鍵の不一致と、ハンドシェイク中にサーバーが閉じた (再起動など) は区別できない。
+                # 1回目はすぐ試し直し、続けて断られたときだけ間隔を広げる。
+                self.auth_streak += 1
                 self.auth_failed = True
                 if not self.auth_noted:
                     self.auth_noted = True
-                    note("共有鍵が一致しません。dualproxy.key か DUALPROXY_SECRET をサーバーと同じにしてしてください")
-                await asyncio.sleep(AUTH_BACKOFF)
+                    note("サーバーが接続を断りました。続く場合は dualproxy.key か DUALPROXY_SECRET を"
+                         "サーバーと同じにしてください")
+                await asyncio.sleep(1.0 if self.auth_streak < 3 else AUTH_BACKOFF)
                 continue
             except (OSError, EOFError, asyncio.TimeoutError) as e:
                 self.unusable[source] += 1
@@ -674,8 +795,14 @@ class Client:
                 epoch = await asyncio.wait_for(reader.readexactly(16), LINK_TIMEOUT)
             except EOFError:
                 raise AuthError("サーバーが共有鍵を拒否しました")
+            # 認証は通った: 一時的な断りで付いた「認証失敗」の表示を消す
+            self.auth_streak = 0
+            self.auth_failed = False
+            self.auth_noted = False
             if self.epoch not in (None, epoch):
-                self.mux.reset()  # サーバーが再起動したので既存の接続は続けられない
+                # サーバーが再起動したか、サーバーがこのセッションを捨てた。
+                # 既存の接続は向こうに無いので続けられない。
+                self.mux.reset()
             self.epoch = epoch
             link = Link(self.mux, reader, writer, source)
             self.active.add(link)
@@ -699,7 +826,11 @@ class Client:
         task = asyncio.current_task()
         self.handlers.add(task)
         try:
-            target = await self.socks_handshake(reader, writer)
+            try:
+                # 挨拶を送らずに居座る接続は閉じる (ハンドラとソケットを溜めない)
+                target = await asyncio.wait_for(self.socks_handshake(reader, writer), SOCKS_TIMEOUT)
+            except asyncio.TimeoutError:
+                return
             if target is None:
                 return
             if not await self.wait_for_link(LINK_WAIT):
@@ -713,16 +844,15 @@ class Client:
             try:
                 ok = await asyncio.wait_for(stream.opened, CONNECT_TIMEOUT + LINK_TIMEOUT)
             except asyncio.TimeoutError:
-                self.mux.forget(stream)  # 開けなかった接続を队列に残すと幽霊の接続先が開く
+                # 諦めたことをサーバーに伝える。遅れて届いたOPENで接続先が開いても、すぐ閉じられる。
+                stream.fail()
                 await self.socks_reply(writer, SOCKS_FAILED)
                 return
             await self.socks_reply(writer, SOCKS_OK if ok else SOCKS_FAILED)
             if not ok:
-                self.mux.forget(stream)
+                stream.finish()
                 return
             await stream.relay(reader, writer)
-        except asyncio.TimeoutError:
-            await self.socks_reply(writer, SOCKS_FAILED)
         except (OSError, EOFError, ValueError):
             pass
         finally:
@@ -730,32 +860,45 @@ class Client:
             writer.close()
 
     async def socks_handshake(self, reader, writer):
+        """RFC 1928 の CONNECT だけを受ける。受けない要求には理由のコードを返して None。"""
         version, count = await reader.readexactly(2)
         methods = await reader.readexactly(count)
         if version != 5 or 0 not in methods:
             writer.write(b"\x05\xff")
+            await writer.drain()
             return None
         writer.write(b"\x05\x00")
         await writer.drain()
-        _, command, _, address_type = await reader.readexactly(4)
+        version, command, _, address_type = await reader.readexactly(4)
         if address_type == 1:
             host = socket.inet_ntop(socket.AF_INET, await reader.readexactly(4))
         elif address_type == 3:
-            host = (await reader.readexactly((await reader.readexactly(1))[0])).decode()
+            raw = await reader.readexactly((await reader.readexactly(1))[0])
+            try:
+                host = raw.decode("ascii")
+            except UnicodeDecodeError:
+                host = ""  # 国際化ドメインはアプリ側で punycode にして来る
         elif address_type == 4:
             host = "[" + socket.inet_ntop(socket.AF_INET6, await reader.readexactly(16)) + "]"
         else:
             await self.socks_reply(writer, SOCKS_BAD_ADDRESS)
             return None
         port = int.from_bytes(await reader.readexactly(2), "big")
-        if command != 1:  # UDPは扱わない
+        if version != 5 or command != 1:  # UDPとBINDは扱わない
             await self.socks_reply(writer, SOCKS_BAD_COMMAND)
+            return None
+        if not host or not port:
+            # 空のホストはサーバー側で「サーバー自身」に解決されてしまう
+            await self.socks_reply(writer, SOCKS_BAD_ADDRESS)
             return None
         return f"{host}:{port}"
 
     async def socks_reply(self, writer, code):
-        writer.write(bytes([5, code, 0, 1, 0, 0, 0, 0, 0, 0]))
-        await writer.drain()
+        try:
+            writer.write(bytes([5, code, 0, 1, 0, 0, 0, 0, 0, 0]))
+            await writer.drain()
+        except (OSError, RuntimeError):
+            pass  # アプリが先に閉じた: 返事が届かなくても後始末は同じ
 
     def received_by_source(self):
         totals = {}
@@ -770,7 +913,7 @@ class Client:
             totals = self.received_by_source()
             rates = [f"{ip} {max(n - previous.get(ip, 0), 0) * 8 / 1e6:.0f}Mbps" for ip, n in totals.items()]
             previous = totals
-            status = "認証失敗" if self.auth_failed else f"リンク{len(self.active)}本"
+            status = "認証失敗" if self.auth_failed and not self.active else f"リンク{len(self.active)}本"
             try:
                 print(f"\r{status}  " + "  ".join(rates) + "   ", end="", flush=True)
             except (OSError, ValueError):
@@ -778,8 +921,9 @@ class Client:
                 pass
 
     async def stop(self):
-        self.server.close()
-        tasks = self.tasks + list(self.handlers)
+        if self.server:
+            self.server.close()
+        tasks = list(self.tasks) + list(self.handlers)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

@@ -65,9 +65,29 @@ function Get-WifiProfileName {
     return ($line -replace '^\s{4}\S.*\s:\s', '').Trim()
 }
 
+function Test-SocksAlive([int]$Port, [int]$TimeoutMs) {
+    # A TCP connect alone is not enough: the kernel accepts into the listen backlog even when the
+    # client's event loop is stuck. Send the SOCKS5 greeting and wait for the client's answer.
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        if (-not $tcp.ConnectAsync('127.0.0.1', $Port).Wait($TimeoutMs)) { return $false }
+        $stream = $tcp.GetStream()
+        $stream.Write([byte[]](5, 1, 0), 0, 3)
+        $buffer = New-Object byte[] 2
+        $read = $stream.ReadAsync($buffer, 0, 2)
+        if (-not $read.Wait($TimeoutMs)) { return $false }
+        return ($read.Result -eq 2 -and $buffer[0] -eq 5 -and $buffer[1] -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $tcp.Close()
+    }
+}
+
 function Stop-StrayClients {
+    $pattern = '--socks-port {0}(\s|$)' -f $SocksPort
     $strays = Get-CimInstance Win32_Process -Filter "Name like 'python%'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like '*dualproxy.py client*' -and $_.CommandLine -like "*--socks-port $SocksPort*" }
+        Where-Object { $_.CommandLine -like '*dualproxy.py client*' -and $_.CommandLine -match $pattern }
     foreach ($proc in $strays) {
         Log ("killing stray client pid=$($proc.ProcessId)")
         Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
@@ -92,6 +112,7 @@ Stop-StrayClients
 
 $client = $null
 $backoff = 5
+$unresponsive = 0
 while ($true) {
   # One failed check (a locked log file, a flaky cmdlet) must not end the supervisor:
   # with ErrorActionPreference Stop it would exit and nothing would restart the client.
@@ -104,8 +125,19 @@ while ($true) {
         if ($client.HasExited) {
             Log "client exited code=$($client.ExitCode); restarting in $backoff s"
             $client = $null
+            $unresponsive = 0
             Start-Sleep -Seconds $backoff
             $backoff = [Math]::Min($backoff * 2, 60)
+        } elseif (Test-SocksAlive $SocksPort 3000) {
+            $unresponsive = 0
+        } else {
+            # A client that is alive but no longer answers would otherwise need a manual restart.
+            $unresponsive++
+            if ($unresponsive -ge 3) {
+                Log "client pid=$($client.Id) not answering on socks port $SocksPort for $unresponsive checks; restarting"
+                Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue
+                $unresponsive = 0
+            }
         }
     } elseif (Test-Port $Server $ServerPort 2000) {
         $client = Start-Client $interpreter

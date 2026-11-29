@@ -38,6 +38,24 @@ function Test-Tunnel {
     return (Invoke-Curl @()) -eq '200'
 }
 
+function Get-StrayTun([string]$ExePath) {
+    # Only processes started from exactly this sing-box.exe: other copies are not ours.
+    $full = [System.IO.Path]::GetFullPath($ExePath)
+    $name = [System.IO.Path]::GetFileName($full)
+    return @(Get-CimInstance Win32_Process -Filter "Name = '$name'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and ([System.IO.Path]::GetFullPath($_.ExecutablePath) -eq $full) })
+}
+
+function Stop-StrayTun([string]$ExePath) {
+    # A sing-box left running by an earlier watchdog (one that crashed or was killed by the task
+    # scheduler) is not supervised: if the client then dies, the TUN keeps swallowing every TCP
+    # connection. Stop it, so the only sing-box is one this watchdog started and watches.
+    foreach ($proc in (Get-StrayTun $ExePath)) {
+        Log "stopping unsupervised sing-box pid=$($proc.ProcessId)"
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Start-Tun {
     # sing-box has no log rotation of its own.
     $singLog = Join-Path $PSScriptRoot 'sing-box.log'
@@ -55,7 +73,11 @@ $good = 0
 $bad = 0
 $cooldown = Get-Date
 Log "watchdog start probe=$ProbeUrl socks=$SocksPort start_after=$StartAfter stop_after=$StopAfter"
+Stop-StrayTun (Join-Path $PSScriptRoot 'sing-box.exe')
 while ($true) {
+  # One failed check (a locked log file, a flaky cmdlet) must not end the watchdog: with
+  # ErrorActionPreference Stop it would exit and leave sing-box running with nobody watching.
+  try {
     $socksOk = Test-Socks
     $tunOk = if ($proc) { Test-Tunnel } else { $socksOk }
     if ($tunOk) {
@@ -85,6 +107,8 @@ while ($true) {
         $bad = 0
         $cooldown = (Get-Date).AddSeconds($CooldownSeconds)
     }
-
+  } catch {
+    try { Log "check failed: $($_.Exception.Message)" } catch {}
+  }
     Start-Sleep -Seconds $CheckSeconds
 }

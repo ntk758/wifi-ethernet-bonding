@@ -9,43 +9,55 @@ import subprocess
 import sys
 import time
 
+from dualdl import VIRTUAL_ADAPTERS
+
 SERVER_DEFAULT = ("192.168.3.22", 7443)
 GATEWAY_DEFAULT = "192.168.3.1"
 TIMEOUT = 3.0
 
 
-def interfaces():
-    """(状態, IPv4, インデックス) を返す (169.254.x と 127.x は除く)。
-    PowerShell の名前は日本語になるので、出力は ASCII だけ通す (cp932 で壊れない)。"""
-    script = "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { " \
-        "$a = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; " \
-        "'{0} {1} {2}' -f $_.IPAddress, $_.InterfaceIndex, $a.Status }"
-    try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", script],
-                             capture_output=True, text=True, timeout=30).stdout
-    except (subprocess.TimeoutExpired, OSError) as e:
-        print(f"インターフェース一覧が取れません ({e!r})。--bind 相当の確認は PowerShell で直接どうぞ")
-        return []
+def parse_interfaces(text):
+    """PowerShell の出力 (IPv4|インデックス|状態|名前|説明) から (状態, IPv4, インデックス) を返す。
+    169.254.x・127.x と、束ねに使わないトンネル/VPN (dualproxy の TUN など) は除く。"""
     found = []
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) < 2:
+    for line in text.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) != 5:
             continue
-        ip, idx, status = parts[0], parts[1], (parts[2] if len(parts) > 2 else "?")
+        ip, idx, status, name, description = parts
         if ip.startswith(("169.254.", "127.")):
+            continue
+        if any(word in f"{name} {description}".lower() for word in VIRTUAL_ADAPTERS):
             continue
         found.append((status or "?", ip, idx))
     return found
 
 
+def interfaces():
+    script = "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { " \
+        "$a = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; " \
+        "'{0}|{1}|{2}|{3}|{4}' -f $_.IPAddress, $_.InterfaceIndex, $a.Status, $a.Name, $a.InterfaceDescription }"
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                             capture_output=True, text=True, errors="replace", timeout=30).stdout
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"インターフェース一覧が取れません ({e!r})。--bind 相当の確認は PowerShell で直接どうぞ")
+        return []
+    return parse_interfaces(out or "")
+
+
 def rtt(source_ip, target):
     s = socket.socket()
     s.settimeout(TIMEOUT)
+    t0 = time.monotonic()
     try:
         s.bind((source_ip, 0))
         t0 = time.monotonic()
         s.connect(target)
         return f"OK {(time.monotonic() - t0) * 1000:.1f}ms"
+    except ConnectionRefusedError:
+        # 相手が拒否を返した = その経路で相手まで届いている (ポートが開いていないだけ)
+        return f"OK (接続拒否) {(time.monotonic() - t0) * 1000:.1f}ms"
     except OSError as e:
         return f"FAIL {type(e).__name__} {e}"
     finally:

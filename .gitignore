@@ -10,6 +10,10 @@
 !/share_server_files.py
 !/test_dualproxy.py
 !/test_dualdl.py
+!/test_dualproxy_faults.py
+!/test_dualdl_faults.py
+!/test_tools.py
+!/stress_dualproxy.py
 !/install_client.ps1
 !/install_server.ps1
 !/start_client.ps1

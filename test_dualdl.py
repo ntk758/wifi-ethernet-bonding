@@ -53,9 +53,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ])
 
 
+class QuickHTTPServer(http.server.ThreadingHTTPServer):
+    """HTTPServer.server_bind は自ホスト名を逆引きする (DNS次第で十数秒かかる)。テストでは省く。"""
+
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", self.server_address[1]
+
+
 class DualDlTest(unittest.TestCase):
     def setUp(self):
-        self.server = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+        self.server = QuickHTTPServer(("0.0.0.0", 0), Handler)
         self.server.daemon_threads = True
         self.server.lock = threading.Lock()
         self.server.clients = set()
